@@ -27,7 +27,7 @@ resumable and writes everything into one archive you send back. You do not need 
    Qwen2.5-7B is not gated.
 3. Create a token at https://huggingface.co/settings/tokens: type "Read" is enough (or a
    fine-grained token with "Read access to contents of all public gated repos you can access").
-4. Put it in your shell only, never in a file in the repo:
+4. Put it in your shell only.
    ```
    export HF_TOKEN=hf_xxxxxxxxxxxxxxxxx
    ```
@@ -43,7 +43,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-(If the clone asks for access, Parth will add you to the repository or send a zip.)
+(If the clone asks for access, I will add you to the repository or send a zip.)
 
 ## 4. Preflight (about 5 minutes)
 
@@ -57,7 +57,7 @@ Hugging Face cache), that your token can read all three models, and the data fil
 runs the whole pipeline on 10 questions with Qwen2.5-0.5B (all option orders, depth tables,
 a tiny tuned lens, patching, the lens-equals-model-output assertion, and the results archive),
 which should take well under 10 minutes on a GPU. It ends with `PREFLIGHT: PASS` or a list of
-exactly what failed. Please only start the full run after a PASS (a WARN is fine).
+exactly what failed. Please only start the full run after a PASS
 
 ## 5. Full run
 
@@ -112,6 +112,6 @@ To run one model at a time: `MODELS="qwen25_7b" ARCHIVE=1 SKIP_SETUP=1 bash scri
 
 Send `results_<date>.tar.gz` (expected a few hundred MB) by Google Drive or any file
 transfer, and paste the `sha256` line that `scripts/package_results.py` printed at the end of
-`run.log`. That is all; Parth ingests it with `results/ingest.py`, which checks every file
+`run.log`. That is all; I will ingest it with `results/ingest.py`, which checks every file
 against the manifest. The archive contains no token: only tables, logs, `pip freeze` and the
 `nvidia-smi` GPU line.
