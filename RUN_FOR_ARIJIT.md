@@ -12,7 +12,7 @@ resumable and writes everything into one archive you send back. You do not need 
 |---|---|---|
 | GPU | one NVIDIA GPU with bf16 (Ampere or newer), **>= 24 GiB**; 40 or 80 GB A100 recommended | all three models run in bf16 (16, 15, 18.5 GB weights) |
 | Disk | **~160 GB** free (or **~110 GB** with `KEEP_ACTS=0`) | weights 68 GB (Gemma is published in fp32, 37 GB) + activations ~27/20/30 GB per model; the Hugging Face cache counts too (set `HF_HOME` to move it) |
-| CUDA | NVIDIA driver supporting **CUDA 13.0** for the default `torch==2.14.1` wheel | `nvidia-smi` shows "CUDA Version". If it is older, see section 7 |
+| CUDA | NVIDIA driver supporting **CUDA 12.6** or newer (`torch==2.14.1+cu126`) | `nvidia-smi` shows "CUDA Version". If it is older, see section 7 |
 | Python | 3.10 to 3.13 (developed on 3.13) | |
 | Network | huggingface.co (model weights, WikiText for the tuned lens) | nothing else |
 | Time | ~6 to 8 h on a 40 GB A100, ~4 to 6 h on 80 GB (estimates) | run inside `tmux` or `screen` |
@@ -93,7 +93,8 @@ To run one model at a time: `MODELS="qwen25_7b" ARCHIVE=1 SKIP_SETUP=1 bash scri
 | symptom | fix |
 |---|---|
 | preflight: `hf access ... 403` / gated | accept the licence on that model's page with the same account as the token; for Llama wait for the approval email |
-| preflight: packages FAIL for torch | the pinned version is `torch==2.14.1`; for an older driver install the same version for your CUDA, e.g. `.venv/bin/pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126` |
+| preflight: `gpu: no CUDA device visible` | run `nvidia-smi`. No GPU listed: you are on a login/CPU node, move to a GPU node. A venv made before 12 Oct 2026 has the CUDA 13.0 torch build: `git pull`, then `.venv/bin/pip install --force-reinstall --no-deps torch==2.14.1+cu126 --index-url https://download.pytorch.org/whl/cu126` |
+| `nvidia-smi` CUDA Version below 12.6 | torch 2.14.1 has no build for older CUDA; use a node with a newer driver (CUDA 12.6+, driver 560+) or ask the admins, and send me the `nvidia-smi` output |
 | `CUDA out of memory` | rerun with `BATCH=8` (or 4); it resumes |
 | `No space left on device` | free space or rerun with `KEEP_ACTS=0`; `HF_HOME=/bigdisk/hf` moves the model cache |
 | slow downloads | `.venv/bin/pip install hf_transfer` then `HF_HUB_ENABLE_HF_TRANSFER=1` |

@@ -67,8 +67,7 @@ def check_packages():
         except md.PackageNotFoundError:
             bad.append(f"{name} missing (want {want})")
             continue
-        base = have.split("+")[0]
-        if base != want:
+        if have.split("+")[0] != want.split("+")[0]:  # the CUDA build suffix (+cu126) may differ
             (bad if name in STRICT else warn).append(f"{name} {have} (pinned {want})")
     if bad:
         record("packages", "FAIL", "; ".join(bad) + " -> pip install -r requirements.txt")
@@ -89,7 +88,11 @@ def check_gpu(skip: bool):
         return "cpu"
     if not torch.cuda.is_available():
         record(
-            "gpu", "FAIL", f"no CUDA device visible (torch {torch.__version__}, built for CUDA {torch.version.cuda})"
+            "gpu",
+            "FAIL",
+            f"no CUDA device visible (torch {torch.__version__}, built for CUDA {torch.version.cuda}). "
+            "Check `nvidia-smi`: on a machine without a GPU, move to a GPU node; if its CUDA Version is "
+            "older than this build, see RUN_FOR_ARIJIT.md section 7",
         )
         return "cpu"
     p = torch.cuda.get_device_properties(0)
