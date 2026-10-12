@@ -1,7 +1,7 @@
 # Status (2026-10-08)
 
 ## Environment
-- Python 3.13, torch 2.14.1 (CPU), transformers 5.18.0; no GPU in this container.
+- Python 3.13, torch 2.7.1 (pinned, CUDA 12.8 build; the CPU pilot ran on 2.14.1), transformers 5.18.0; no GPU in this container.
 - `HF_TOKEN` is read from the environment only; it is not set here. Llama and Gemma are gated.
 - Gemma-2-9b ships fp32 (36.97 GB); `scripts/convert_bf16.py` makes an 18 GB bf16 copy.
 

@@ -67,7 +67,7 @@ def check_packages():
         except md.PackageNotFoundError:
             bad.append(f"{name} missing (want {want})")
             continue
-        if have.split("+")[0] != want.split("+")[0]:  # the CUDA build suffix (+cu126) may differ
+        if have.split("+")[0] != want.split("+")[0]:  # the CUDA build suffix (+cu128, +cpu) may differ
             (bad if name in STRICT else warn).append(f"{name} {have} (pinned {want})")
     if bad:
         record("packages", "FAIL", "; ".join(bad) + " -> pip install -r requirements.txt")
