@@ -315,11 +315,11 @@ State frequency (H2), permutation test:
 | Gemma-2-9B   | l_star_cyc |            0.0003 | 0.806             |      1     |
 | Gemma-2-9B   | d_soft     |           -0.0008 | 0.150             |      0.492 |
 
-On the tuned lens only Llama's `l_star_cyc` is significant after Holm, as on the logit lens.
+On the tuned lens only Llama's `l_star_cyc` is significant after Holm. On the logit lens Gemma's `d_soft` was also significant after Holm (p = 0.008). On the tuned lens it is not (p = 0.492).
 
 ## 5. Lens versus patching (H3)
 
-Spearman correlation between patching depth (`patch_l50`, the first layer where recovery >= 0.5) and lens depth on valid patched questions [5]. Bootstrap 95% CI, 1,000 resamples (`results/gpu_extra/h3_patching_vs_lens.csv`). Depths are fractions of L. The registered test uses `d_soft`. `l_star_cyc` is shown because it is the primary metric.
+Spearman correlation between patching depth (`patch_l50`, the first layer where recovery >= 0.5) and lens depth on valid patched questions [5]. Bootstrap 95% CI, 2,000 resamples (`config/run.yaml` `stats.n_boot`; `results/gpu_extra/h3_patching_vs_lens.csv`). Depths are fractions of L. The registered test uses `d_soft`. `l_star_cyc` is shown because it is the primary metric.
 
 | model        | lens metric         |   n |   Spearman | 95% CI (bootstrap)   |     p |   median patching depth (l/L) |   median lens depth (l/L) |
 |:-------------|:--------------------|----:|-----------:|:---------------------|------:|------------------------------:|--------------------------:|
@@ -348,7 +348,7 @@ A patched question is valid if the clean answer is correct and the corruption mo
 | Qwen2.5-7B   |      1200 |     711 |       489 |                  360 |                               129 |
 | Gemma-2-9B   |      1200 |     660 |       540 |                  315 |                               225 |
 
-The patching sample itself does not cover the analysis set evenly. By design (`run/patch.py`), it excludes Country Prediction and stems that name a state, because an entity swap cannot change those answers. It is stratified by attribute and frequency tier with equal quotas. Of the 1,200 questions, 783 are State Prediction, 350 Association and 67 General Awareness, against roughly equal shares of the four types in the analysis set (section 3 tables).
+The patching sample itself does not cover the analysis set evenly. By design (`run/patch.py`), it excludes Country Prediction and stems that name a state, because an entity swap cannot change those answers. It is stratified by attribute and frequency tier with equal quotas. Of the 1,200 questions, 783 (65%) are State Prediction, 350 (29%) Association and 67 (6%) General Awareness. In the 14,313 questions of Llama's frequency analysis (question-type table in section 3) the shares are 33% Country Prediction, 25% State Prediction, 22% Association and 21% General Awareness.
 
 Share invalid (invalid / n) by level (`results/gpu_extra/patch_validity_breakdown.csv`):
 
@@ -465,7 +465,7 @@ What this means for H3:
 - Several metrics have negative half-split correlations: `d_margin` and `l_star_cal_mean` in all three models, `l_star_cyc` in Llama. The halves are `cyc0+cyc2` against `cyc1+cyc3`, which place the gold answer at different letters. The cause has not been examined.
 - Agreement between the original and permuted option orders is weak (Spearman 0.12 to 0.40), so single-order depth estimates depend heavily on option order.
 - The mixed model never converged cleanly, so every reported estimate is OLS with state-clustered errors.
-- Frequency effects are small in absolute terms: at most 0.2 layers per SD of frequency on either metric.
+- Frequency effects are small in absolute terms: at most 0.21 layers per SD of frequency on `l_star_cyc` or `d_soft`, on either readout.
 - The patching sample excludes Country Prediction and is not proportional to the analysis set. After validity filtering, the H3 sample differs from the patching sample by state, question type and lens depth (section 6).
 - H3, the pageviews analysis and the attribute and question-type breakdowns were coded after the run (`analysis/robustness.py`), to the specification in [5] and [7]. The patching validity analysis is not in the plan.
 - Batch size 64 differs from the configured per-model batch sizes. This affects rounding only and is not expected to move any reported number. It was not checked on these GPU outputs.
