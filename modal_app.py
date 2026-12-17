@@ -351,6 +351,21 @@ def full_run_job(model: str, max_usd: float) -> int:
     _link_volume()
     usd_h = usd_per_hour(GPU, FULL_CPU, FULL_MEM_GIB)
     _start_call(f"full_run {model}", usd_h)
+    smi = subprocess.run(
+        ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    print(f"[modal] nvidia-smi: {smi}", flush=True)
+    try:
+        driver_major = int(smi.split(",")[1].strip().split(".")[0])
+    except (IndexError, ValueError):
+        driver_major = 0
+    if driver_major < 570:  # torch 2.7.1+cu128 needs driver 570+
+        print(f"[modal] GPU driver below 570 ({smi!r}): stopping before any work", flush=True)
+        _commit("driver check")
+        return 3
     max_s = max_usd / usd_h * 3600 - STARTUP_S
     print(f"[modal] {model} on {GPU}: stops itself after {max_s / 60:.0f} min (${max_usd:.2f})", flush=True)
     env = _env(
