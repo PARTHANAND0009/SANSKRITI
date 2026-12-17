@@ -168,8 +168,36 @@ def _ledger_lines() -> list[list[str]]:
     return [x.split("\t") for x in data.splitlines()[1:] if x.strip()]
 
 
+def billed_usd(rows: list[list[str]] | None = None) -> float:
+    """Modal's own billed cost for this app (every resource, egress included) since the first
+    ledger entry, from `modal billing report`. It lags by up to an hour; 0.0 if unavailable."""
+    import json
+    import sys
+
+    rows = _ledger_lines() if rows is None else rows
+    if not rows:
+        return 0.0
+    start = min(r[2] for r in rows)[:10]
+    # an explicit end: with the default ('now') the report comes back empty
+    end = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    modal_cli = str(Path(sys.executable).with_name("modal"))
+    try:
+        out = subprocess.run(
+            [modal_cli, "billing", "report", "--start", start, "--end", end, "-r", "h", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        ).stdout
+        return sum(float(r["cost"]) for r in json.loads(out) if r.get("description") == app.name)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return 0.0
+
+
 def spent_usd() -> float:
-    return sum(float(x[4]) for x in _ledger_lines())
+    """The larger of the ledger (current to the last commit) and Modal's bill (exact, but lagging)."""
+    rows = _ledger_lines()
+    return max(sum(float(x[4]) for x in rows), billed_usd(rows))
 
 
 # ---- helpers (run in the container) ------------------------------------------------------
@@ -451,7 +479,9 @@ def spend():
     for r in rows:
         print(f"{r[1]:<24} {r[2]}  {int(r[3]) / 60:6.1f} min  ${float(r[4]):.2f}")
     total = sum(float(r[4]) for r in rows)
-    print(f"total ${total:.2f} of ${BUDGET_USD:.2f}; left ${BUDGET_USD - total:.2f}")
+    billed = billed_usd(rows)
+    left = BUDGET_USD - max(total, billed)
+    print(f"ledger ${total:.2f}, Modal bill ${billed:.2f} (lags up to 1 h); left ${left:.2f} of ${BUDGET_USD:.2f}")
     try:
         log = b"".join(vol.read_file("results/gpu_run_log.tsv")).decode()
     except modal.exception.NotFoundError:
