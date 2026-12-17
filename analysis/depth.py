@@ -405,7 +405,7 @@ def _load_table(out, model, variant, readout):
 
 
 def cmd_table(args, cfg):
-    from crystal.models import load_model_and_tokenizer
+    from crystal.models import load_lens_head
 
     mcfg = model_config(args.model)
     if mcfg.get("proxy") and not args.allow_proxy:
@@ -415,7 +415,7 @@ def cmd_table(args, cfg):
     qids, acts, _ = load_acts(args.model, args.variant)
     prompts = load_prompts().set_index("qid").loc[list(qids)]
     gold_col = variant_columns(args.variant)[1]
-    model, _ = load_model_and_tokenizer(mcfg, args.device, cpu_layers=args.cpu_layers)
+    model = load_lens_head(mcfg, args.device)  # final norm + unembedding only: the readout needs nothing else
     translator = None
     if args.readout == "tuned":
         from run.tune_lens import load_tuned_lens
@@ -524,7 +524,9 @@ def main(argv=None):
     t.add_argument("--model", required=True)
     t.add_argument("--variant", default="cyc0")
     t.add_argument("--device", default="cpu")
-    t.add_argument("--cpu-layers", type=int, default=None)
+    t.add_argument(
+        "--cpu-layers", type=int, default=None, help="ignored: only the final norm and unembedding are loaded"
+    )
     t.add_argument("--readout", choices=["logit", "tuned"], default="logit")
     t.add_argument("--lens", default=None, help="tuned lens file (default lenses/{model}.pt)")
     t.add_argument("--allow-proxy", action="store_true", help="testing only; proxy results are never analysis")

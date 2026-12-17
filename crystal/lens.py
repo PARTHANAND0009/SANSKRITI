@@ -56,12 +56,18 @@ def _softcapped(model, logits: torch.Tensor) -> torch.Tensor:
     return logits if cap is None else torch.tanh(logits / cap) * cap
 
 
+def head_logits(model, normed: torch.Tensor) -> torch.Tensor:
+    """The model's own head on final-norm output [..., d_model]: unembedding, then Gemma 2's
+    softcap, as in the *ForCausalLM forward. Apply it only to the positions that are needed."""
+    return _softcapped(model, unembed(model)(normed))
+
+
 def lens_logits(model, resid: torch.Tensor, layer: int, translator=None) -> torch.Tensor:
     """Vocabulary logits [..., V] from resid [..., d_model] at readout layer `layer`.
 
     translator: a tuned lens, callable (resid, layer) -> resid; None gives the logit lens.
     """
-    return _softcapped(model, unembed(model)(_normed(model, resid, layer, translator)))
+    return head_logits(model, _normed(model, resid, layer, translator))
 
 
 def lens_option_logits(model, resid: torch.Tensor, layer: int, option_ids, translator=None) -> torch.Tensor:

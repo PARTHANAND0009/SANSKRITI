@@ -10,6 +10,7 @@ Output: acts/{model}/{variant}/shard_XXXXX.npz with
 and meta.json. Shards that already hold the expected qids are skipped, so a rerun resumes.
 
   python -m run.forward --model llama31_8b --device cuda --variant cyc0
+  python -m run.forward --model llama31_8b --device cuda --variant cyc0 cyc1 cyc2 cyc3 perm   # one model load
 """
 
 from __future__ import annotations
@@ -150,58 +151,66 @@ def main(argv=None):
     ap.add_argument("--split", choices=["analysis", "all"], default="analysis")
     ap.add_argument("--include-leaks", action="store_true", help="keep leaks_answer rows in the analysis split")
     ap.add_argument(
-        "--variant", choices=list(VARIANTS), default="cyc0", help="cyc0..cyc3: gold at A..D; perm: seeded shuffle"
+        "--variant",
+        nargs="+",
+        choices=list(VARIANTS),
+        default=["cyc0"],
+        help="cyc0..cyc3: gold at A..D; perm: seeded shuffle. Several run in turn on one loaded model",
     )
-    ap.add_argument("--out", default=None, help="default: {acts}/{model}/{variant}")
+    ap.add_argument("--out", default=None, help="default: {acts}/{model}/{variant}; only with a single --variant")
     ap.add_argument("--sample", type=int, default=None, help="seeded random sample of N rows from the split")
     ap.add_argument(
         "--cpu-layers", type=int, default=None, help="CPU only: blocks kept in RAM, the rest streamed from disk"
     )
     args = ap.parse_args(argv)
+    if args.out and len(args.variant) > 1:
+        ap.error("--out takes a single --variant")
 
     set_seed(cfg["seed"])
     mcfg = model_config(args.model)
     df = select_rows(args.split, args.limit, include_leaks=args.include_leaks, sample=args.sample, seed=cfg["seed"])
     model, tok = load_model_and_tokenizer(mcfg, args.device, cpu_layers=args.cpu_layers)
     opt_ids = resolve_option_ids(mcfg, tok)
-    out_dir = Path(args.out) if args.out else resolve(cfg["paths"]["acts"]) / args.model / args.variant
     import transformers
 
-    meta = {
-        "model_key": args.model,
-        "model_id": mcfg["id"],
-        "proxy": bool(mcfg.get("proxy")),
-        "n_layers": mcfg["n_layers"],
-        "n_readout_layers": mcfg["n_layers"] + 1,
-        "layer_convention": "0 = embeddings, k = output of block k",
-        "d_model": model.config.hidden_size,
-        "dtype": mcfg["dtype"],
-        "split": args.split,
-        "include_leaks": args.include_leaks,
-        "limit": args.limit,
-        "sample": args.sample,
-        "cpu_layers": args.cpu_layers,
-        "variant": args.variant,
-        "n_rows": len(df),
-        "shard_size": args.shard_size,
-        "option_token_variant": mcfg["option_token_variant"],
-        "option_ids": opt_ids,
-        "torch": torch.__version__,
-        "transformers": transformers.__version__,
-        "python": platform.python_version(),
-        "device": args.device,
-    }
-    run_forward(
-        model,
-        tok,
-        df,
-        out_dir,
-        opt_ids,
-        prompt_field=variant_columns(args.variant)[0],
-        shard_size=args.shard_size,
-        batch_size=args.batch_size or mcfg["batch_size"],
-        meta=meta,
-    )
+    for variant in args.variant:
+        out_dir = Path(args.out) if args.out else resolve(cfg["paths"]["acts"]) / args.model / variant
+        meta = {
+            "model_key": args.model,
+            "model_id": mcfg["id"],
+            "proxy": bool(mcfg.get("proxy")),
+            "n_layers": mcfg["n_layers"],
+            "n_readout_layers": mcfg["n_layers"] + 1,
+            "layer_convention": "0 = embeddings, k = output of block k",
+            "d_model": model.config.hidden_size,
+            "dtype": mcfg["dtype"],
+            "split": args.split,
+            "include_leaks": args.include_leaks,
+            "limit": args.limit,
+            "sample": args.sample,
+            "cpu_layers": args.cpu_layers,
+            "variant": variant,
+            "n_rows": len(df),
+            "shard_size": args.shard_size,
+            "option_token_variant": mcfg["option_token_variant"],
+            "option_ids": opt_ids,
+            "torch": torch.__version__,
+            "transformers": transformers.__version__,
+            "python": platform.python_version(),
+            "device": args.device,
+        }
+        log.info(f"{args.model} [{variant}] -> {out_dir}")
+        run_forward(
+            model,
+            tok,
+            df,
+            out_dir,
+            opt_ids,
+            prompt_field=variant_columns(variant)[0],
+            shard_size=args.shard_size,
+            batch_size=args.batch_size or mcfg["batch_size"],
+            meta=meta,
+        )
 
 
 if __name__ == "__main__":

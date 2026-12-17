@@ -28,7 +28,7 @@ import torch.nn.functional as F
 
 from crystal.hooks import record_residuals, stacked
 from crystal.io import load_run_config, model_config, resolve, set_seed
-from crystal.lens import decoder_layers, lens_logits, n_readout_layers
+from crystal.lens import decoder_layers, head_logits, lens_logits, n_readout_layers
 from crystal.log import setup_logging
 from crystal.models import load_model_and_tokenizer
 
@@ -73,10 +73,21 @@ def load_tuned_lens(path, device="cpu") -> TunedLens:
 
 @torch.no_grad()
 def residuals_all_positions(model, input_ids, attention_mask):
-    """Per-layer residuals [B, T, d] for layers 0..L, and the final logits [B, T, V]."""
+    """Per-layer residuals [B, T, d] for layers 0..L, and the final-norm output [B, T, d].
+
+    Runs the decoder without the head: full-vocabulary logits at every position ([B, T, V],
+    1 GB in bf16 for Llama at 8 x 512) are what ran out of GPU memory, and callers need them at
+    a subset of positions (train), at none (calibration), or one batch at a time (evaluate).
+    head_logits(model, normed[positions]) gives the model's output logits there.
+    """
     with record_residuals(model, lambda h: h.detach()) as store:
-        out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-    return stacked(store, len(decoder_layers(model))), out.logits
+        out = model.get_decoder()(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    return stacked(store, len(decoder_layers(model))), out.last_hidden_state
+
+
+def final_logprobs(model, normed: torch.Tensor) -> torch.Tensor:
+    """log p_final [..., V] (float32) from final-norm output [..., d] at the selected positions."""
+    return F.log_softmax(head_logits(model, normed).float(), -1)
 
 
 def text_batches(tok, split: str, seq_len: int, n_tokens: int, seed: int, min_doc_chars: int = 200):
@@ -102,11 +113,14 @@ def text_batches(tok, split: str, seq_len: int, n_tokens: int, seed: int, min_do
 
 
 def kl_final_vs_lens(model, lens, resid, final_logp, layer, positions):
-    """Mean KL(p_final || p_lens) at `layer` over the selected positions."""
+    """Mean KL(p_final || p_lens) at `layer` over the selected positions.
+
+    final_logp: log p_final at those positions only (final_logprobs(model, normed[positions])).
+    """
     h = resid[layer][positions]
     logits = lens_logits(model, h, layer, translator=lens).float()
     lp = F.log_softmax(logits, -1)
-    t = final_logp[positions]
+    t = final_logp
     return (t.exp() * (t - lp)).sum(-1).mean()
 
 
@@ -117,10 +131,10 @@ def evaluate(model, lens, chunks, batch, device, max_tokens_per_seq=None):
     tot_raw, tot_tuned, n = np.zeros(L1), np.zeros(L1), 0
     for s in range(0, len(chunks), batch):
         ids = chunks[s : s + batch].to(device)
-        resid, logits = residuals_all_positions(model, ids, torch.ones_like(ids))
-        final_logp = F.log_softmax(logits.float(), -1)
+        resid, normed = residuals_all_positions(model, ids, torch.ones_like(ids))
         pos = (slice(None), slice(1, max_tokens_per_seq))  # skip the BOS position
-        k = final_logp[pos].shape[0] * final_logp[pos].shape[1]
+        final_logp = final_logprobs(model, normed[pos])
+        k = final_logp.shape[0] * final_logp.shape[1]
         for layer in range(L1):
             tot_raw[layer] += kl_final_vs_lens(model, None, resid, final_logp, layer, pos).item() * k
             tot_tuned[layer] += kl_final_vs_lens(model, lens, resid, final_logp, layer, pos).item() * k
@@ -155,11 +169,11 @@ def train(
     for step in range(steps):
         idx = torch.randint(0, len(chunks), (batch,), generator=g)
         ids = chunks[idx].to(device)
-        resid, logits = residuals_all_positions(model, ids, torch.ones_like(ids))
-        final_logp = F.log_softmax(logits.float(), -1)
+        resid, normed = residuals_all_positions(model, ids, torch.ones_like(ids))
         T = ids.shape[1]
         pos_t = torch.stack([torch.randperm(T - 1, generator=g)[:tokens_per_seq] + 1 for _ in range(batch)])
         pos = (torch.arange(batch)[:, None].expand_as(pos_t), pos_t)
+        final_logp = final_logprobs(model, normed[pos])  # the head at the loss positions only
         opt.zero_grad(set_to_none=True)
         total = 0.0
         for layer in range(L1):  # backward per layer keeps memory flat

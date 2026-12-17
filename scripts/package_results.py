@@ -14,7 +14,9 @@ import datetime as dt
 import io
 import json
 import logging
+import os
 import platform
+import re
 import subprocess
 import sys
 import tarfile
@@ -68,13 +70,28 @@ def collect(include_acts: bool, include_lens_weights: bool) -> list[Path]:
     return out
 
 
+def _git_state() -> dict:
+    """Commit, branch and dirty flag from git; where the code was copied without .git (a container
+    image), from CRYSTAL_GIT_COMMIT / CRYSTAL_GIT_BRANCH / CRYSTAL_GIT_DIRTY set when it was built."""
+    commit = _run(["git", "rev-parse", "HEAD"])
+    if re.fullmatch(r"[0-9a-f]{40}", commit):
+        return {
+            "git_commit": commit,
+            "git_branch": _run(["git", "rev-parse", "--abbrev-ref", "HEAD"]),
+            "git_dirty": bool(_run(["git", "status", "--porcelain", "--untracked-files=no"])),
+        }
+    return {
+        "git_commit": os.environ.get("CRYSTAL_GIT_COMMIT", commit or "unavailable"),
+        "git_branch": os.environ.get("CRYSTAL_GIT_BRANCH", "unavailable"),
+        "git_dirty": os.environ.get("CRYSTAL_GIT_DIRTY", "unknown") == "1",
+    }
+
+
 def environment() -> dict:
     env = {
         "python": platform.python_version(),
         "platform": platform.platform(),
-        "git_commit": _run(["git", "rev-parse", "HEAD"]),
-        "git_branch": _run(["git", "rev-parse", "--abbrev-ref", "HEAD"]),
-        "git_dirty": bool(_run(["git", "status", "--porcelain", "--untracked-files=no"])),
+        **_git_state(),
         "nvidia_smi": _run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"]),
     }
     try:
