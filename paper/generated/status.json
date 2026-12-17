@@ -1,9 +1,9 @@
 {
-  "Curves": "pilot",
-  "Dist": "pilot",
-  "Freq": "pilot",
-  "Rel": "pilot",
-  "Patch": "pending",
-  "Models": "pilot",
-  "Effects": "pilot"
+  "Curves": "full",
+  "Dist": "full",
+  "Freq": "full",
+  "Rel": "full",
+  "Patch": "full",
+  "Models": "full",
+  "Effects": "full"
 }
