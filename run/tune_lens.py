@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import time
 
 import numpy as np
@@ -244,18 +245,15 @@ def main(argv=None):
     dev = lens.deviation_from_identity()
     out = resolve(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "state_dict": lens.state_dict(),
-            "n_readout_layers": n_readout_layers(model),
-            "d_model": d_model,
-            "model_id": mcfg["id"],
-            "proxy": bool(mcfg.get("proxy")),
-            "args": vars(args),
-            "train_data": "Salesforce/wikitext wikitext-103-raw-v1 train",
-        },
-        out / f"{args.model}.pt",
-    )
+    ckpt = {
+        "state_dict": lens.state_dict(),
+        "n_readout_layers": n_readout_layers(model),
+        "d_model": d_model,
+        "model_id": mcfg["id"],
+        "proxy": bool(mcfg.get("proxy")),
+        "args": vars(args),
+        "train_data": "Salesforce/wikitext wikitext-103-raw-v1 train",
+    }
     report = {
         "model": args.model,
         "model_id": mcfg["id"],
@@ -269,7 +267,13 @@ def main(argv=None):
         "input_scale": lens.scale.tolist(),
         "args": vars(args),
     }
-    (out / f"{args.model}.eval.json").write_text(json.dumps(report, indent=2))
+    # report first, weights last, each written whole and renamed: gpu_run.sh treats the pair as done
+    tmp = out / f"{args.model}.eval.tmp"
+    tmp.write_text(json.dumps(report, indent=2))
+    os.replace(tmp, out / f"{args.model}.eval.json")
+    tmp = out / f"{args.model}.tmp.pt"
+    torch.save(ckpt, tmp)
+    os.replace(tmp, out / f"{args.model}.pt")
     log.info("layer  KL(logit lens)  KL(tuned lens)  |A/s|   input scale s")
     for layer in range(len(raw)):
         scale = lens.scale[layer].item()

@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 
 import numpy as np
@@ -427,8 +428,10 @@ def cmd_table(args, cfg):
     out = resolve(args.out)
     out.mkdir(parents=True, exist_ok=True)
     stem = f"depth_{args.model}_{args.variant}_{args.readout}"
-    tab.to_parquet(out / f"{stem}.parquet", index=False)
     (out / f"{stem}.meta.json").write_text(json.dumps({**meta, "readout": args.readout}, indent=2))
+    tmp = out / f"{stem}.parquet.tmp"  # written whole, then renamed: gpu_run.sh skips on the parquet's existence
+    tab.to_parquet(tmp, index=False)
+    os.replace(tmp, out / f"{stem}.parquet")
     L = int(tab.L.iloc[0])
     c = tab[tab.correct_final]
     log.info(

@@ -192,6 +192,7 @@ def main(argv=None):
             "variant": variant,
             "n_rows": len(df),
             "shard_size": args.shard_size,
+            "batch_size": args.batch_size or mcfg["batch_size"],
             "option_token_variant": mcfg["option_token_variant"],
             "option_ids": opt_ids,
             "torch": torch.__version__,

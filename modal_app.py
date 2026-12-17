@@ -3,6 +3,7 @@
     modal run modal_app.py::download_weights                          # CPU only: all weights + WikiText
     modal run modal_app.py::preflight                                 # L40S, Qwen2.5-0.5B pipeline check
     modal run --detach modal_app.py::full_run --models llama31_8b    # one model per call
+    modal run modal_app.py::spend                                     # money so far, per-step timings
     modal run --detach modal_app.py::full_run --models qwen25_7b
     modal run --detach modal_app.py::full_run --models gemma2_9b
     modal run modal_app.py::finalize                                  # CPU only: cross-model analysis + archive
@@ -12,6 +13,11 @@ Everything the run writes lives on the Volume (HF_HOME, acts/, results/, lenses/
 cache), so a rerun of the same command resumes: scripts/gpu_run.sh skips each step whose
 outputs are complete. The Volume is committed after every finished step, every 10 minutes and
 at exit. HF_TOKEN comes from the Modal secret "huggingface" and is never printed or written.
+
+Money: every call writes its estimated cost to spend.tsv on the Volume while it runs. full_run
+starts only if the budget left covers it, and stops itself (resumably) at the smaller of the
+model's ceiling and the budget left. Run one call at a time: two calls writing the Volume at
+once can overwrite each other's commits.
 
 GPU calls run only steps that need the GPU (CPU_STEPS=0); the CPU-only analysis that
 gpu_run.sh would otherwise run with the GPU idle (aggregate, split-half, reliability, primary
@@ -27,6 +33,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import modal
@@ -36,15 +43,31 @@ GPU = "H100"  # full_run; "A100-80GB" and "L40S" also work (see GPU_USD_PER_HOUR
 PREFLIGHT_GPU = "L40S"  # preflight.py fails below 24 GiB; L4 / A10G report < 24 GiB, L40S is the cheapest above
 MODELS = ("llama31_8b", "qwen25_7b", "gemma2_9b")
 PROXY = "qwen25_05b_proxy"
-# Forward batch per model on an 80 GB GPU (only speed: see BATCH in scripts/gpu_run.sh)
+# Forward batch per model on an 80 GB GPU. Faster, but not bit-identical to the models.yaml
+# sizes (16, 16, 8): see the BATCH notes in the commit / README. "" keeps models.yaml.
 BATCH = "llama31_8b=64 qwen25_7b=64 gemma2_9b=64"
-# Modal list prices, Dec 2026, for the per-call spending guard in full_run
+
+# Budget. GPU prices are Modal's Dec 2026 list prices; the CPU and memory rates are assumptions
+# ($0.0000131 per core-second, $0.00000222 per GiB-second). Costs are estimates from wall time.
+BUDGET_USD = 11.40
+RESERVE_USD = 0.30  # kept back for finalize and rounding
 GPU_USD_PER_HOUR = {"H100": 4.29, "A100-80GB": 2.69, "L40S": 1.99}
-MAX_USD_PER_CALL = 4.50  # full_run stops itself (resumably) after this much GPU time; override with --max-usd
+CPU_USD_PER_CORE_HOUR = 0.0472
+MEM_USD_PER_GIB_HOUR = 0.0080
+STARTUP_S = 90  # billed container start before the function body runs (image load, CUDA init)
+# Per-call ceiling for full_run, about 1.25x the upper end of each model's estimate: a slower
+# run than that stops and resumes on the next call, after you have seen why
+CEILING_USD = {"llama31_8b": 3.20, "qwen25_7b": 3.00, "gemma2_9b": 5.00}
 STALL_MINUTES = 30  # no output for this long = hung: stop instead of billing until the 24 h timeout
 COMMIT_EVERY_S = 600  # also commit the Volume this often, so a lost container loses at most 10 min of shards
 # Same patterns as the download step in scripts/gpu_run.sh, so that step finds everything cached
 WEIGHT_PATTERNS = ["*.json", "*.safetensors", "*.model"]
+
+# container sizes: (cores, GiB used for the cost estimate)
+FULL_CPU, FULL_MEM_GIB = 2.0, 16  # memory: 8 GiB reserved, up to 32 GiB at peaks (see full_run_job)
+PREFLIGHT_CPU, PREFLIGHT_MEM_GIB = 2.0, 8
+DOWNLOAD_CPU, DOWNLOAD_MEM_GIB = 2.0, 4
+FINALIZE_CPU, FINALIZE_MEM_GIB = 2.0, 16
 
 REPO = Path(__file__).resolve().parent
 ROOT = Path("/root/SANSKRITI")  # the repo inside the container
@@ -52,6 +75,11 @@ VOL = Path("/vol")
 # repo path -> Volume directory: every output and cache of the run
 ON_VOLUME = {"acts": "acts", "results": "results", "lenses": "lenses", "data/raw": "data_raw"}
 ARCHIVE_DIR = VOL / "archive"
+LEDGER = "spend.tsv"  # on the Volume: one line per call, updated while it runs
+
+
+def usd_per_hour(gpu: str | None, cpu: float, mem_gib: float) -> float:
+    return (GPU_USD_PER_HOUR[gpu] if gpu else 0.0) + cpu * CPU_USD_PER_CORE_HOUR + mem_gib * MEM_USD_PER_GIB_HOUR
 
 
 def _git(*args: str) -> str:
@@ -107,6 +135,43 @@ vol = modal.Volume.from_name("crystal-vol", create_if_missing=False)
 hf_secret = modal.Secret.from_name("huggingface")
 
 
+# ---- spend ledger -------------------------------------------------------------------------
+_CALL: dict = {}
+
+
+def _start_call(fn: str, usd_h: float) -> None:
+    now = dt.datetime.now(dt.timezone.utc)
+    _CALL.update(id=uuid.uuid4().hex[:8], fn=fn, usd_h=usd_h, t0=time.time(), start=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    _record_spend()
+
+
+def _record_spend() -> None:
+    """Write this call's line of spend.tsv (wall time since start + STARTUP_S, at its hourly rate)."""
+    if not _CALL:
+        return
+    s = time.time() - _CALL["t0"] + STARTUP_S
+    line = f"{_CALL['id']}\t{_CALL['fn']}\t{_CALL['start']}\t{s:.0f}\t{s / 3600 * _CALL['usd_h']:.3f}\n"
+    p = VOL / LEDGER
+    lines = p.read_text().splitlines(keepends=True) if p.exists() else ["call\tfunction\tstart_utc\tseconds\tusd\n"]
+    lines = [x for x in lines if not x.startswith(_CALL["id"] + "\t")] + [line]
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text("".join(lines))
+    os.replace(tmp, p)
+
+
+def _ledger_lines() -> list[list[str]]:
+    """spend.tsv read from the Volume (local side), without its header; [] before the first call."""
+    try:
+        data = b"".join(vol.read_file(LEDGER)).decode()
+    except modal.exception.NotFoundError:
+        return []
+    return [x.split("\t") for x in data.splitlines()[1:] if x.strip()]
+
+
+def spent_usd() -> float:
+    return sum(float(x[4]) for x in _ledger_lines())
+
+
 # ---- helpers (run in the container) ------------------------------------------------------
 def _link_volume() -> None:
     """Make acts/, results/, lenses/ and data/raw/ symlinks into the Volume; the files the repo
@@ -125,9 +190,15 @@ def _link_volume() -> None:
 
 
 def _commit(why: str) -> None:
+    """Record spend and commit the Volume. A failure is logged, never raised: it must not stop
+    the loop that watches a paid run (the next commit, or the one at exit, retries)."""
     t0 = time.time()
-    vol.commit()
-    print(f"[modal] volume committed ({why}, {time.time() - t0:.0f}s)", flush=True)
+    try:
+        _record_spend()
+        vol.commit()
+        print(f"[modal] volume committed ({why}, {time.time() - t0:.0f}s)", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[modal] volume commit failed ({why}): {type(e).__name__}: {e}", flush=True)
 
 
 def _stop(proc: subprocess.Popen) -> None:
@@ -184,8 +255,8 @@ def _run_and_commit(cmd: list[str], env: dict, max_seconds: float | None = None)
             last_commit = time.time()
         if time.time() - last_out[0] > STALL_MINUTES * 60:
             stopped = f"no output for {STALL_MINUTES} min"
-        elif max_seconds and time.time() - t0 > max_seconds:
-            stopped = f"spending guard: {max_seconds / 3600:.2f} h of GPU time reached"
+        elif max_seconds is not None and time.time() - t0 > max_seconds:
+            stopped = f"spending limit for this call reached after {max_seconds / 60:.0f} min"
         if stopped:
             print(f"[modal] stopping the run: {stopped}. Rerun the same command to resume.", flush=True)
             _stop(proc)
@@ -206,7 +277,14 @@ def _stamp() -> str:
 
 
 # ---- remote functions ---------------------------------------------------------------------
-@app.function(volumes={VOL: vol}, secrets=[hf_secret], cpu=2.0, memory=4096, timeout=4 * 3600, max_containers=1)
+@app.function(
+    volumes={VOL: vol},
+    secrets=[hf_secret],
+    cpu=DOWNLOAD_CPU,
+    memory=DOWNLOAD_MEM_GIB * 1024,
+    timeout=4 * 3600,
+    max_containers=1,
+)
 def download_weights_job():
     """CPU only: every model the run and the preflight load, and WikiText-103 for the tuned lens."""
     import sys
@@ -214,6 +292,7 @@ def download_weights_job():
     from huggingface_hub import snapshot_download
 
     _link_volume()
+    _start_call("download_weights", usd_per_hour(None, DOWNLOAD_CPU, DOWNLOAD_MEM_GIB))
     sys.path.insert(0, str(ROOT))
     from crystal.io import model_config
 
@@ -240,8 +319,8 @@ def download_weights_job():
     gpu=PREFLIGHT_GPU,
     volumes={VOL: vol},
     secrets=[hf_secret],
-    cpu=2.0,
-    memory=8192,
+    cpu=PREFLIGHT_CPU,
+    memory=PREFLIGHT_MEM_GIB * 1024,
     timeout=3600,
     scaledown_window=2,
     max_containers=1,
@@ -250,6 +329,7 @@ def preflight_job() -> int:
     """scripts/preflight.py on the proxy. --skip-disk: every large file goes to the Volume, which
     has no fixed size, so the free-space check on the container disk does not apply here."""
     _link_volume()
+    _start_call("preflight", usd_per_hour(PREFLIGHT_GPU, PREFLIGHT_CPU, PREFLIGHT_MEM_GIB))
     subprocess.run(["df", "-h", "/", str(VOL)], check=False)
     return _run_and_commit([".venv/bin/python", "scripts/preflight.py", "--skip-disk"], _env())
 
@@ -258,7 +338,7 @@ def preflight_job() -> int:
     gpu=GPU,
     volumes={VOL: vol},
     secrets=[hf_secret],
-    cpu=2.0,
+    cpu=FULL_CPU,
     # 8 GiB reserved, up to 32 GiB used while a model is read into RAM before it moves to the GPU
     # (gemma2_9b: ~19 GB in bf16) and while depth tables concatenate one order's activations
     # (load_acts holds the shards and their concatenation, ~12 GB for gemma2_9b)
@@ -269,7 +349,10 @@ def preflight_job() -> int:
 )
 def full_run_job(model: str, max_usd: float) -> int:
     _link_volume()
-    max_s = max_usd / GPU_USD_PER_HOUR[GPU] * 3600 if GPU in GPU_USD_PER_HOUR else None
+    usd_h = usd_per_hour(GPU, FULL_CPU, FULL_MEM_GIB)
+    _start_call(f"full_run {model}", usd_h)
+    max_s = max_usd / usd_h * 3600 - STARTUP_S
+    print(f"[modal] {model} on {GPU}: stops itself after {max_s / 60:.0f} min (${max_usd:.2f})", flush=True)
     env = _env(
         MODELS=model,
         ARCHIVE="1",
@@ -285,11 +368,18 @@ def full_run_job(model: str, max_usd: float) -> int:
     return _run_and_commit(["bash", "scripts/gpu_run.sh"], env, max_seconds=max_s)
 
 
-@app.function(volumes={VOL: vol}, cpu=2.0, memory=16384, timeout=6 * 3600, max_containers=1)  # no token needed
+@app.function(
+    volumes={VOL: vol},  # no secret: nothing here needs the token
+    cpu=FINALIZE_CPU,
+    memory=FINALIZE_MEM_GIB * 1024,
+    timeout=6 * 3600,
+    max_containers=1,
+)
 def finalize_job() -> int:
     """CPU only, after all three models: aggregate, split-half, reliability, primary metric,
     stats, and the final archive."""
     _link_volume()
+    _start_call("finalize", usd_per_hour(None, FINALIZE_CPU, FINALIZE_MEM_GIB))
     env = _env(
         MODELS=" ".join(MODELS),
         ARCHIVE="1",
@@ -309,22 +399,53 @@ def download_weights():
 
 @app.local_entrypoint()
 def preflight():
+    left = BUDGET_USD - spent_usd()
+    print(f"budget left before preflight: ${left:.2f}")
     rc = preflight_job.remote()
     print("preflight exit code", rc)
 
 
 @app.local_entrypoint()
-def full_run(models: str, max_usd: float = MAX_USD_PER_CALL):
-    """One model per call: --models llama31_8b | qwen25_7b | gemma2_9b."""
+def full_run(models: str, max_usd: float = 0.0):
+    """One model per call: --models llama31_8b | qwen25_7b | gemma2_9b. The call stops itself at
+    min(the model's ceiling, budget left - reserve); --max-usd sets the limit explicitly instead."""
     keys = models.split()
     if len(keys) != 1 or keys[0] not in MODELS:
         raise SystemExit(f"--models takes exactly one of {MODELS} (one model per GPU call), got {models!r}")
-    print(f"{keys[0]} on {GPU}; stops itself after ${max_usd:.2f} of GPU time (rerun to resume)")
-    rc = full_run_job.remote(keys[0], max_usd)
-    print(f"{keys[0]}: exit code {rc}")
+    m = keys[0]
+    spent = spent_usd()
+    left = BUDGET_USD - spent - RESERVE_USD
+    cap = max_usd if max_usd > 0 else min(CEILING_USD[m], left)
+    print(f"spent so far ${spent:.2f} of ${BUDGET_USD:.2f}; this call may spend up to ${cap:.2f}")
+    if cap < 0.50:
+        raise SystemExit("not enough budget left for a GPU call; nothing started (see `modal run modal_app.py::spend`)")
+    rc = full_run_job.remote(m, cap)
+    print(f"{m}: exit code {rc}; spent so far ${spent_usd():.2f}")
 
 
 @app.local_entrypoint()
 def finalize():
     rc = finalize_job.remote()
     print("finalize exit code", rc)
+
+
+@app.local_entrypoint()
+def spend():
+    """No container: the cost ledger and per-step durations, read from the Volume."""
+    rows = _ledger_lines()
+    for r in rows:
+        print(f"{r[1]:<24} {r[2]}  {int(r[3]) / 60:6.1f} min  ${float(r[4]):.2f}")
+    total = sum(float(r[4]) for r in rows)
+    print(f"total ${total:.2f} of ${BUDGET_USD:.2f}; left ${BUDGET_USD - total:.2f}")
+    try:
+        log = b"".join(vol.read_file("results/gpu_run_log.tsv")).decode()
+    except modal.exception.NotFoundError:
+        return
+    per = {}
+    for line in log.splitlines()[1:]:
+        _, model, step, sec = line.split("\t")
+        per.setdefault(model, []).append((step, int(sec)))
+    for model, steps in per.items():
+        print(f"\n{model}: {sum(s for _, s in steps) / 60:.1f} min in logged steps")
+        for step, sec in steps:
+            print(f"  {step:<40} {sec / 60:6.1f} min")

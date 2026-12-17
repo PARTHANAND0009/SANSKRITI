@@ -151,7 +151,7 @@ EOF
         --variant $pending "${BATCH_ARG[@]}"
     fi
 
-    [[ -f lenses/$m.pt ]] || step "$m" tune_lens $PY -m run.tune_lens --model "$m" --device cuda
+    [[ -f lenses/$m.pt && -f lenses/$m.eval.json ]] || step "$m" tune_lens $PY -m run.tune_lens --model "$m" --device cuda
 
     for readout in logit tuned; do
       for v in $VARIANTS; do
